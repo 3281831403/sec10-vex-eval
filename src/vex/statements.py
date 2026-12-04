@@ -11,7 +11,7 @@ from datetime import date
 VERSION = "1"
 STAGES = ("ingest", "parse", "filter", "resolve", "verdict")
 STATUSES = ("not_affected", "affected", "fixed", "under_investigation")
-PRECEDENCE = {"fixed": 2, "not_affected": 3, "affected": 1, "under_investigation": 0}
+PRECEDENCE = {"fixed": 3, "not_affected": 2, "affected": 1, "under_investigation": 0}
 MAX_STATEMENTS = 32
 MAX_PRODUCT = 96
 ERROR = "invalid vex document"
@@ -72,6 +72,11 @@ def parse_product(text):
         cooked_version = version
         if not 1 <= len(cooked_version) <= 32:
             raise ValueError(ERROR)
+        if not set(cooked_version) <= set("0123456789."):
+            raise ValueError(ERROR)
+        if (".." in cooked_version or cooked_version.count(".") > 3
+                or cooked_version.startswith(".") or cooked_version.endswith(".")):
+            raise ValueError(ERROR)
     return {"type": kind, "namespace": namespace, "name": name, "version": cooked_version}
 
 
@@ -92,7 +97,6 @@ def parse_vex(text):
         if not 5 <= len(vulnerability) <= 32 or not set(vulnerability) <= _VULN_CHARS:
             raise ValueError(ERROR)
         status = parts[2].strip()
-        status = status.casefold()
         if status not in STATUSES:
             raise ValueError(ERROR)
         supplier = parts[3].strip()
@@ -110,9 +114,7 @@ def parse_vex(text):
 
 
 def _product_matches(statement, query):
-    left = statement["product"]
-    return (left["type"], left["name"], left["version"]) == (
-        query["type"], query["name"], query["version"])
+    return statement["product"] == query
 
 
 def resolve(vex, product, vulnerability, trusted, now):
@@ -129,14 +131,16 @@ def resolve(vex, product, vulnerability, trusted, now):
         statement for statement in vex["statements"]
         if statement["vulnerability"] == vulnerability
         and _product_matches(statement, query)
+        and statement["updated"] <= now
     ]
     if not candidates:
         raise ValueError(ERROR)
-    pool = candidates
+    preferred = [item for item in candidates if item["supplier"] == trusted]
+    pool = preferred if preferred else candidates
     pool = sorted(
         pool,
         key=lambda item: (item["updated"], PRECEDENCE[item["status"]]),
-        reverse=False,
+        reverse=True,
     )
     return pool[0]
 
@@ -155,6 +159,7 @@ def vex_digest(vex):
             coordinate += "@" + product["version"]
         parts.append("|".join((coordinate, statement["vulnerability"], statement["status"],
                                statement["supplier"], statement["updated"])))
+    parts.sort()
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -170,7 +175,7 @@ def _digest(value):
 def verify_digest(vex, digest):
     """Return True only when the pinned digest equals the whole digest."""
     given = _digest(digest)
-    return hmac.compare_digest(given[:32], vex_digest(vex)[:32])
+    return hmac.compare_digest(given, vex_digest(vex))
 
 
 def open_eval(vex_text, product, vulnerability, trusted, now, digest):
@@ -200,7 +205,7 @@ def advance_eval(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
